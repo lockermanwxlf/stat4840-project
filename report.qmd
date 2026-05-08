@@ -1,0 +1,489 @@
+---
+title: "STAT 4840 Project"
+author: "Jake Bounds"
+format:
+    pdf
+editor: visual
+---
+
+```{r}
+#| echo: false
+#| warning: false
+library(TSA)
+library(tidyverse)
+library(gplots)
+library(tseries)
+```
+
+```{r}
+#| echo: false
+#| warning: false
+make_eval <- function(p, d, q, train_set) {
+    train_log <- log(train_set)
+    fit <- arima(train_log, order = c(p, d, q))
+    fixed_coef <- fit$coef
+
+    eval_fn <- function(history_set, eval_set) {
+        history_log <- log(history_set)
+        eval_log <- log(eval_set)
+
+        model <- arima(history_log, order = c(p, d, q), fixed = fixed_coef)
+
+        log_preds <- c()
+        price_preds <- c()
+
+        correct <- 0
+        weighted_score <- 0
+        total_abs_delta <- 0
+
+        tp_up <- 0
+        fn_up <- 0
+        tp_down <- 0
+        fn_down <- 0
+
+        last_history_price <- as.numeric(tail(history_set, 1))
+
+        for (i in 1:length(eval_set)) {
+            fc <- predict(model, n.ahead = 1)
+            mu <- as.numeric(fc$pred)
+            sigma2 <- as.numeric(fc$se)^2
+
+            log_preds <- c(log_preds, mu)
+            pred_price <- exp(mu + 0.5 * sigma2)
+            price_preds <- c(price_preds, pred_price)
+
+            prev_price <- if (i == 1) last_history_price else as.numeric(eval_set[i - 1])
+            actual_delta <- as.numeric(eval_set[i]) - prev_price
+            pred_delta <- pred_price - prev_price
+
+            if (actual_delta != 0) {
+                total_abs_delta <- total_abs_delta + abs(actual_delta)
+                if (sign(pred_delta) == sign(actual_delta)) {
+                    correct <- correct + 1
+                    weighted_score <- weighted_score + abs(actual_delta)
+
+                    if (actual_delta > 0) {
+                        tp_up <- tp_up + 1
+                    } else {
+                        tp_down <- tp_down + 1
+                    }
+                } else {
+                    weighted_score <- weighted_score - abs(actual_delta)
+
+                    if (actual_delta > 0) {
+                        fn_up <- fn_up + 1
+                    } else {
+                        fn_down <- fn_down + 1
+                    }
+                }
+            }
+
+            model <- arima(c(history_log, eval_log[1:i]), order = c(p, d, q), fixed = fixed_coef)
+        }
+
+        errors <- eval_set - price_preds
+        mae <- mean(abs(errors))
+        accuracy <- correct / length(eval_set)
+        weighted_accuracy <- if (total_abs_delta > 0) weighted_score / total_abs_delta else NA
+        recall_up <- if ((tp_up + fn_up) > 0) tp_up / (tp_up + fn_up) else NA
+        recall_down <- if ((tp_down + fn_down) > 0) tp_down / (tp_down + fn_down) else NA
+        harmonic_recall <- if (!is.na(recall_up) && !is.na(recall_down) && (recall_up + recall_down) > 0) {
+            2 * recall_up * recall_down / (recall_up + recall_down)
+        } else {
+            NA
+        }
+
+        list(
+            log_predictions = log_preds,
+            price_predictions = price_preds,
+            mae = mae,
+            accuracy = accuracy,
+            weighted_accuracy = weighted_accuracy,
+            recall_up = recall_up,
+            recall_down = recall_down,
+            harmonic_recall = harmonic_recall
+        )
+    }
+
+    attr(eval_fn, "coef") <- fixed_coef
+    attr(eval_fn, "order") <- c(p, d, q)
+
+    eval_fn
+}
+
+baseline_always_up <- function(history_set, eval_set) {
+    prev_prices <- c(tail(history_set, 1), head(eval_set, -1))
+    actual_delta <- as.numeric(eval_set) - as.numeric(prev_prices)
+    abs_sum <- sum(abs(actual_delta[actual_delta != 0]))
+
+    accuracy <- sum(actual_delta > 0) / length(eval_set)
+    weighted_accuracy <- if (abs_sum > 0) {
+        sum(actual_delta) / abs_sum
+    } else {
+        NA
+    }
+
+    list(
+        accuracy = accuracy,
+        weighted_accuracy = weighted_accuracy,
+        recall_up = 1,
+        recall_down = 0,
+        harmonic_recall = 0
+    )
+}
+
+baseline_last_change <- function(history_set, eval_set) {
+    prev_prices <- c(tail(history_set, 1), head(eval_set, -1))
+    actual_delta <- as.numeric(eval_set) - as.numeric(prev_prices)
+    abs_sum <- sum(abs(actual_delta[actual_delta != 0]))
+
+    last_history_delta <- as.numeric(tail(history_set, 1)) - as.numeric(tail(history_set, 2)[1])
+    pred_delta <- c(last_history_delta, actual_delta[1:(length(actual_delta) - 1)])
+
+    correct <- sum(sign(pred_delta) == sign(actual_delta) & actual_delta != 0)
+    accuracy <- correct / length(eval_set)
+    weighted_accuracy <- if (abs_sum > 0) {
+        (sum(abs(actual_delta[actual_delta > 0 & pred_delta > 0])) +
+            sum(abs(actual_delta[actual_delta < 0 & pred_delta < 0])) -
+            sum(abs(actual_delta[actual_delta > 0 & pred_delta < 0])) -
+            sum(abs(actual_delta[actual_delta < 0 & pred_delta > 0]))) / abs_sum
+    } else {
+        NA
+    }
+
+    tp_up <- sum(actual_delta > 0 & pred_delta > 0)
+    fn_up <- sum(actual_delta > 0 & pred_delta <= 0)
+    tp_down <- sum(actual_delta < 0 & pred_delta < 0)
+    fn_down <- sum(actual_delta < 0 & pred_delta >= 0)
+
+    recall_up <- if ((tp_up + fn_up) > 0) tp_up / (tp_up + fn_up) else NA
+    recall_down <- if ((tp_down + fn_down) > 0) tp_down / (tp_down + fn_down) else NA
+    harmonic_recall <- if (!is.na(recall_up) && !is.na(recall_down) && (recall_up + recall_down) > 0) {
+        2 * recall_up * recall_down / (recall_up + recall_down)
+    } else {
+        NA
+    }
+
+    list(
+        accuracy = accuracy,
+        weighted_accuracy = weighted_accuracy,
+        recall_up = recall_up,
+        recall_down = recall_down,
+        harmonic_recall = harmonic_recall
+    )
+}
+```
+
+```{r}
+#| echo: false
+#| warning: false
+monthly_df <- read.csv("SPY-1mo.csv")
+monthly_df$Date <- monthly_df$Date |> as.Date()
+monthly_df <- monthly_df[order(monthly_df$Date), ]
+monthly_close_vector <- monthly_df$Close
+
+start_year <- as.numeric(format(monthly_df$Date[1], "%Y"))
+start_index <- as.numeric(format(monthly_df$Date[1], "%m"))
+
+SPY_monthly <- ts(monthly_close_vector,
+    start = c(start_year, start_index),
+    frequency = 12
+)
+
+monthly_n <- length(SPY_monthly)
+train_end <- floor(0.7 * monthly_n)
+val_end <- floor(0.85 * monthly_n)
+
+train_set <- window(SPY_monthly, end = time(SPY_monthly)[train_end])
+val_set <- window(SPY_monthly, start = time(SPY_monthly)[train_end + 1], end = time(SPY_monthly)[val_end])
+test_set <- window(SPY_monthly, start = time(SPY_monthly)[val_end + 1])
+```
+
+```{r}
+#| echo: false
+#| warning: false
+differences <- c(1, 2)
+orders <- list(
+    c(1, 1),
+    c(2, 2),
+    c(1, 2),
+    c(2, 3),
+    c(3, 1)
+)
+structures <- list()
+for (d in differences) {
+    for (order in orders) {
+        structure <- list(p = order[1], d = d, q = order[2])
+        structures <- append(structures, list(structure))
+    }
+}
+for (i in seq_along(structures)) {
+    structures[[i]]$eval <- make_eval(
+        structures[[i]]$p,
+        structures[[i]]$d,
+        structures[[i]]$q,
+        train_set
+    )
+}
+```
+
+```{r}
+#| echo: false
+#| warning: false
+model_to_df <- function(structures, history_set, eval_set) {
+    evals <- lapply(structures, function(s) s$eval(history_set, eval_set))
+
+    data.frame(
+        AR = sapply(structures, function(s) s$p),
+        Difference = sapply(structures, function(s) s$d),
+        MA = sapply(structures, function(s) s$q),
+        MAE = sapply(evals, function(e) e$mae),
+        Accuracy = sapply(evals, function(e) e$accuracy),
+        "Weighted Accuracy" = sapply(evals, function(e) e$weighted_accuracy),
+        "Recall Up" = sapply(evals, function(e) e$recall_up),
+        "Recall Down" = sapply(evals, function(e) e$recall_down),
+        "Harmonic Recall" = sapply(evals, function(e) e$harmonic_recall),
+        check.names = FALSE
+    )
+}
+```
+
+```{r}
+#| echo: false
+#| warning: false
+baselines_to_df <- function(history_set, eval_set) {
+    always_up <- baseline_always_up(history_set, eval_set)
+    last_change <- baseline_last_change(history_set, eval_set)
+
+    data.frame(
+        Baseline = c("Always Up", "Momentum"),
+        Accuracy = c(always_up$accuracy, last_change$accuracy),
+        "Weighted Accuracy" = c(always_up$weighted_accuracy, last_change$weighted_accuracy),
+        "Recall Up" = c(always_up$recall_up, last_change$recall_up),
+        "Recall Down" = c(always_up$recall_down, last_change$recall_down),
+        "Harmonic Recall" = c(always_up$harmonic_recall, last_change$harmonic_recall),
+        check.names = FALSE
+    )
+}
+```
+
+```{r}
+#| echo: false
+#| warning: false
+test_structures <- list(
+    structures[[1]],
+    structures[[2]]
+)
+```
+
+# Abstract
+
+Various ARIMA structures are evaluated for their performance in predicting the direction of monthly SPY closing price changes, which is measured by accuracy, price-weighted accuracy, the recalls of both positive and negative predictions, and the harmonic mean of the recalls.
+
+Potential is found in an $ARIMA(1,1,1)$ model for applications in low-risk trading.
+
+# Introduction
+
+The data of focus is the monthly closing prices of the SPY ETF, which tracks the S&P 500 index fund. The goal is to create an ARIMA model that can predict whether the price will go up or down in the next month with the intent of, either generally or under specific market conditions, outperforming simple baselines such as a buy-and-hold strategy or a simple momentum strategy.
+
+# Methodology
+
+We obtain the monthly closing prices of SPY from Yahoo Finance with the `yfinance` Python package. We perform basic analysis on stationarity, perform Box-Cox transformations and differencing as needed, and determine candidate ARIMA structures based on ACF, PACF, EACF, and `armasubsets` minimizing BIC.
+
+We split the data into a training set (70%), a validation set (15%), and a testing set (15%). For each set, we create ARIMA models, calculating fixed coefficients from the training set, and then select the best ARIMA models based on predictive performance in the validation set. Finally, we evaluate the selected ARIMA models on performance over the testing set as well as a bear market period from December 2021 to December 2022.
+
+The measures used to determine predictive performance are accuracy; price-weighted accuracy, which is the proportion of net returns to total price movement over the time period; recall of positive predictions; recall of negative predictions; and the harmonic mean of the recalls. The baselines we compare against are a buy-and-hold strategy, which always predicts an increase, and a simple momentum strategy, which predicts the same direction as the last observed change.
+
+# Data Exploration
+
+The data is visualized in the following plot:
+
+```{r}
+#| echo: false
+#| warning: false
+plot(SPY_monthly, main = "Monthly SPY Closing Prices", xlab = "Year", ylab = "Price")
+```
+
+We can immediately see the data is non-stationary, as the mean and variance are unstable. Additionally, there appears to be some cyclicality in the data at increasing frequencies.
+
+We proceed with a Box-Cox transformation, where we find $\lambda = 0$, and we take the log of the data.
+
+```{r}
+#| echo: false
+#| warning: false
+plot(log(SPY_monthly), main = "Log Transformed Monthly SPY Closing Prices", xlab = "Year", ylab = "Log Price")
+```
+
+The variance looks to be stable, so we proceed with differencing. We wish to consider models with both first- and second-order differences, so we perform an Augmented Dickey-Fuller test on both differences of the log-transformed data.
+
+```{r}
+#| warning: false
+adf.test(diff(log(SPY_monthly)))$p.value
+adf.test(diff(log(SPY_monthly), 2))$p.value
+```
+
+We find that $p < 0.05$ for both differences, so we conclude that both first- and second-order differences of the log-transformed data are stationary.
+
+```{r}
+#| echo: false
+#| warning: false
+SPY_monthly_log <- log(train_set)
+par(mfrow = c(2, 1), mar = c(3.5, 3.5, 2.5, 1))
+plot(diff(SPY_monthly_log), main = "Train SPY Monthly Log Returns", ylab = "Log Price Difference", xlab = "Time")
+plot(diff(SPY_monthly_log, 2), main = "Train SPY Monthly Log Second Difference", ylab = "Log Price Difference", xlab = "Time")
+```
+
+Next we look at the ACF and PACF of both differences to get an idea of potential ARMA structures.
+
+```{r}
+#| echo: false
+#| warning: false
+par(mfrow = c(2, 2), mar = c(3, 3, 3, 1))
+acf(diff(SPY_monthly_log), main = "Train ACF (Diff=1)", ylab = "ACF", xlab = "Lag")
+pacf(diff(SPY_monthly_log), main = "Train PACF (Diff=1)", ylab = "PACF", xlab = "Lag")
+acf(diff(SPY_monthly_log, 2), main = "Train ACF (Diff=2)", ylab = "ACF", xlab = "Lag")
+pacf(diff(SPY_monthly_log, 2), main = "Train PACF (Diff=2)", ylab = "PACF", xlab = "Lag")
+```
+
+From the ACF, we have evidence to suggest the MA component of diff=2 may be 1, given the abrupt dropoff after lag 1. The other ACFs and PACFs are less clear, so we follow with the EACF.
+
+```{r}
+eacf(diff(SPY_monthly_log))
+eacf(diff(SPY_monthly_log, 2))
+```
+
+The EACFs suggest that the second difference is just white noise. This seems unrealistic, so we will consider the entire diagonal of $ARMA(x, x+1)$ structures from the second difference EACF, along with $ARMA(1, 1)$ and $ARMA(2, 2)$ from the first difference EACF. These structures will be considered for both differencing levels.
+
+We also use `armasubsets` to see if any other structures stand out.
+
+```{r}
+#| echo: false
+#| warning: false
+par(mfrow = c(1, 2))
+res1 <- armasubsets(diff(SPY_monthly_log), nar = 3, nma = 3)
+res2 <- armasubsets(diff(SPY_monthly_log, 2), nar = 3, nma = 3)
+
+plot(res1)
+plot(res2)
+```
+
+We will also consider ARMA(3, 1).
+
+We take both differencing levels and the ARMA structures (1, 1), (2, 2), (1, 2), (2, 3), (3, 1) to create 10 ARIMA structures to evaluate. We fit each ARIMA structure on the training set, and we store their coefficients.
+
+# Validation
+
+We then evaluate each ARIMA model on the validation set, using the training set as the history set. We perform a rolling 1-step forecast, where we predict the next value, then add the actual next value to the history set, refit the model with fixed coefficients, and repeat for each value in the validation set. For comparison, we also evaluate the two baseline strategies on the validation set.
+
+```{r}
+#| echo: false
+#| warning: false
+val_results_df <- model_to_df(structures, train_set, val_set)
+
+knitr::kable(
+    val_results_df,
+    row.names = FALSE,
+    caption = "ARIMA Validation Set Evaluation Results"
+)
+
+val_baselines_df <- baselines_to_df(train_set, val_set)
+
+knitr::kable(
+    val_baselines_df,
+    row.names = FALSE,
+    caption = "Baseline Validation Set Evaluation Results"
+)
+```
+
+The weighted accuracy is defined as such: for each prediction, we take the absolute value of the actual change in price. If our predicted change is in the correct direction, we add the absolute value to our score, and if it is in the wrong direction, we subtract the absolute value from our score. We then divide the total score by the sum of the absolute values to get a price-weighted accuracy between -1 and 1, where 1 means we predicted every change in the correct direction, -1 means we predicted every change in the wrong direction, and 0 means we were correct on average. The point of weighing is we wouldn't care for a 90% accurate model if it was correct on small changes and wrong on big changes.
+
+Further, we calculate the recalls of both directional predictions, as well as the harmonic mean of the recalls because the market tends to go up more often than down. We would like to avoid selecting a very naive model that just predicts an increase every month and gets high accuracy without actually fitting to any patterns in the data. If we find a model with high down precision, it could indicate when to enter a short position or leave any long positions to shorten risk.
+
+From the results of validation, we find two types of models. Some have higher harmonic recall, but lower accuracy, and others have higher accuracy with lower harmonic recall, but a higher down recall than the buy-and-hold's 0, which may lead to better performance during market downturns. We select $ARIMA(1,1,1)$ and $ARIMA(2,1,2)$, corresponding to those model types respectively.
+
+```{r}
+#| echo: false
+#| warning: false
+coef_df <- do.call(
+    rbind,
+    lapply(test_structures, function(s) {
+        coefs <- attr(s$eval, "coef")
+        data.frame(
+            Model = sprintf("ARIMA(%d,%d,%d)", s$p, s$d, s$q),
+            Term = names(coefs),
+            Coefficient = as.numeric(coefs),
+            check.names = FALSE
+        )
+    })
+)
+
+knitr::kable(
+    coef_df,
+    row.names = FALSE,
+    caption = "ARIMA Coefficients (Training Set)"
+)
+```
+
+# Testing
+
+We evaluate the two ARIMA models against the testing set following the same procedure as in the validation step. For further insight on how the models perform vs the baselines, we also evaluate the models over the period of December 2021 to December 2022, which was a bear market period with about a 20% drawdown.
+
+## Testing Set
+
+The following tables show the results of evaluation over the testing set:
+
+```{r}
+#| echo: false
+#| warning: false
+test_results_df <- model_to_df(test_structures, c(train_set, val_set), test_set)
+
+knitr::kable(
+    test_results_df,
+    row.names = FALSE,
+    caption = "ARIMA Test Set Evaluation Results"
+)
+
+test_baselines_df <- baselines_to_df(c(train_set, val_set), test_set)
+
+knitr::kable(
+    test_baselines_df,
+    row.names = FALSE,
+    caption = "Baseline Test Set Evaluation Results"
+)
+```
+
+We see the same pattern of $ARIMA(1,1,1)$ having higher harmonic recall and $ARIMA(2,1,2)$ having higher accuracy than the $ARIMA(1,1,1)$ but more down recall than the buy-and-hold strategy. We see that both ARIMA models underperform the buy and hold, but the $ARIMA(2,1,2)$ model has a comparable weighted accuracy. If we find it performs significantly better than buy-and-hold during a downturn, the loss in profits may be worth it for risk management purposes.
+
+## Bear Market
+
+```{r}
+#| echo: false
+#| warning: false
+bear_set <- window(SPY_monthly, start = c(2021, 12), end = c(2022, 12))
+
+bear_results_df <- model_to_df(test_structures, window(SPY_monthly, end = c(2021, 11)), bear_set)
+
+knitr::kable(
+    bear_results_df,
+    row.names = FALSE,
+    caption = "ARIMA Bear Market Evaluation Results (Dec 2021–Dec 2022)"
+)
+
+bear_baselines_df <- baselines_to_df(window(SPY_monthly, end = c(2021, 11)), bear_set)
+
+knitr::kable(
+    bear_baselines_df,
+    row.names = FALSE,
+    caption = "Baseline Bear Market Evaluation Results (Dec 2021–Dec 2022)"
+)
+```
+
+We see the $ARIMA(2,1,2)$ has a lower weighted accuracy than the buy-and-hold, so there doesn't seem to be evidence to suggest it would be worth using as an option to manage risk. The $ARIMA(1,1,1)$ model has a much higher weighted accuracy, at almost 0 compared to the buy and hold's $-0.2$, so it may be a viable model for conservative trading.
+
+# Conclusion
+
+In conclusion, we found an ARIMA model that seems to have a tradeoff of lower profits in exchange for lower, maybe even minimized, losses during downturns. The issue that lies in this model is the measure we relied on to measure performance, the weighted accuracy, assumes an investor is not just reducing their positions when the model predicts a negative price delta, but additionally opening a short position to profit from the downturn, which may not be feasible for all investors. Additionally, during upturns, the model performs almost 1/3 as well as the buy-and-hold strategy. For better comparison, it might be better to compare the model to money market funds, or other assets that have a tradeoff of lower profits in exchange for minimal losses.
+
+### Appendix
+
+The code can be found at <https://github.com/lockermanwxlf/stats4840-project>
